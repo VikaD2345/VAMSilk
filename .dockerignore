@@ -3,3 +3,10 @@ node_modules
 dist
 backend/vamsilk.db
 backend/vamsilk-backend.exe
+.env
+.env.*
+!.env.example
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.exe

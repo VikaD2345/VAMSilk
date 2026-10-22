@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import Spider from '../components/Spider'
 import { GlitchTitle } from '../components/Brand'
 import { IconClip, IconClose, IconPhone, IconPlus, IconSearch, IconStar } from '../components/Icons'
 import { useApp } from '../context/AppState'
@@ -23,7 +22,6 @@ export default function Chats() {
     sendMessage,
     markChatRead,
     addContact,
-    createGroup,
     deleteMessage,
     togglePin,
     toggleMute,
@@ -32,15 +30,13 @@ export default function Chats() {
     readReceipts,
     presence,
     directory,
+    syncError,
   } = useApp()
   const [params, setParams] = useSearchParams()
   const [query, setQuery] = useState('')
   const [draft, setDraft] = useState('')
   const [contactsOpen, setContactsOpen] = useState(false)
   const [peopleQuery, setPeopleQuery] = useState('')
-  const [groupMode, setGroupMode] = useState(false)
-  const [groupName, setGroupName] = useState('')
-  const [groupIds, setGroupIds] = useState([])
   const [toast, setToast] = useState('')
   const [reply, setReply] = useState(null)
   const [emojiOpen, setEmojiOpen] = useState(false)
@@ -50,11 +46,13 @@ export default function Chats() {
   const peopleInput = useRef(null)
 
   const openId = params.get('open')
-  const active = chats.find((chat) => chat.id === (openId || activeChatId)) || chats[0]
+  const active = chats.find((chat) => chat.id === (openId || activeChatId)) || null
 
   useEffect(() => {
     if (active) markChatRead(active.id)
   }, [active?.id])
+
+  useEffect(() => () => markChatRead(null), [])
 
   useEffect(() => {
     if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight
@@ -71,7 +69,7 @@ export default function Chats() {
     return chats.filter((chat) => matches(chat, q))
   }, [chats, q])
 
-  const strangers = useMemo(() => directory.filter((person) => !chats.some((chat) => chat.id === person.id)), [chats])
+  const strangers = useMemo(() => directory.filter((person) => !chats.some((chat) => chat.id === person.id)), [chats, directory])
   const foundPeople = useMemo(() => {
     if (!q) return []
     return strangers.filter((person) => matches(person, q))
@@ -85,13 +83,17 @@ export default function Chats() {
     markChatRead(id)
     setInfoOpen(false)
     setReply(null)
-    setParams(id === 'vams' ? {} : { open: id })
+    setParams(id ? { open: id } : {})
   }
 
-  function shoot(event) {
+  async function shoot(event) {
     event.preventDefault()
     if (!active || !draft.trim()) return
-    sendMessage(active.id, draft, reply)
+    const result = await sendMessage(active.id, draft, reply)
+    if (!result?.ok) {
+      showToast(result?.error || 'Не удалось отправить сообщение')
+      return
+    }
     setDraft('')
     setReply(null)
     setEmojiOpen(false)
@@ -102,21 +104,6 @@ export default function Chats() {
     window.setTimeout(() => setToast(''), 2400)
   }
 
-  function toggleMember(id) {
-    setGroupIds((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id]))
-  }
-
-  function makeGroup() {
-    const id = createGroup(groupName, groupIds)
-    if (!id) return
-    setGroupMode(false)
-    setGroupName('')
-    setGroupIds([])
-    setContactsOpen(false)
-    setPeopleQuery('')
-    selectChat(id)
-  }
-
   function startWith(person) {
     const id = addContact(person.id)
     setContactsOpen(false)
@@ -125,10 +112,11 @@ export default function Chats() {
     if (id) selectChat(id)
   }
 
-  function onFile(event) {
+  async function onFile(event) {
     const file = event.target.files?.[0]
     if (!file || !active) return
-    sendMessage(active.id, `кинул нить: ${file.name}`)
+    const result = await sendMessage(active.id, `кинул нить: ${file.name}`)
+    if (!result?.ok) showToast(result?.error || 'Не удалось отправить сообщение')
     event.target.value = ''
   }
 
@@ -147,15 +135,7 @@ export default function Chats() {
           <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Найти в паутине" />
         </label>
 
-        <button className="pin-card" type="button" onClick={() => selectChat('anya')}>
-          <Spider className="spider-pin" />
-          <span>
-            <strong>VAMSilk</strong>
-            <b>Аня кинула тебе нить!</b>
-            <em>«кинь конфиг docker-compose»</em>
-          </span>
-        </button>
-
+        {syncError ? <p className="empty-search" role="alert">{syncError}</p> : null}
         <p className="section-label">НА НИТКЕ</p>
         <div className="online-row">
           {online.map((chat) => (
@@ -321,19 +301,17 @@ export default function Chats() {
             <button type="button" className="btn-ghost" onClick={() => toggleMute(active.id)}>
               {active.muted ? 'Включить сигналы' : 'Без сигналов'}
             </button>
-            {active.id !== 'vams' ? (
-              <button
-                type="button"
-                className="btn-outline"
-                onClick={() => {
-                  removeChat(active.id)
-                  setInfoOpen(false)
-                  selectChat('vams')
-                }}
-              >
-                Удалить чат
-              </button>
-            ) : null}
+            <button
+              type="button"
+              className="btn-outline"
+              onClick={() => {
+                removeChat(active.id)
+                setInfoOpen(false)
+                selectChat(null)
+              }}
+            >
+              Удалить чат
+            </button>
           </div>
         </aside>
       ) : null}
@@ -360,29 +338,6 @@ export default function Chats() {
               />
             </label>
 
-            <button
-              className="btn-ghost"
-              type="button"
-              onClick={() => {
-                setGroupMode((value) => !value)
-                setGroupIds([])
-              }}
-            >
-              {groupMode ? 'Отмена' : 'Сплести группу'}
-            </button>
-            {groupMode ? (
-              <div className="group-build">
-                <input
-                  value={groupName}
-                  onChange={(event) => setGroupName(event.target.value)}
-                  placeholder="Название группы"
-                />
-                <button className="btn-hot group-go" type="button" disabled={groupIds.length < 2} onClick={makeGroup}>
-                  Создать из {groupIds.length}
-                </button>
-              </div>
-            ) : null}
-
             <div className="drawer-scroll">
             <p className="section-label">УЖЕ НА НИТИ</p>
             <div className="person-list">
@@ -390,15 +345,15 @@ export default function Chats() {
                 <button
                   key={chat.id}
                   type="button"
-                  className={`person-row${groupMode && groupIds.includes(chat.id) ? ' on' : ''}`}
-                  onClick={() => (groupMode ? toggleMember(chat.id) : (setContactsOpen(false), selectChat(chat.id)))}
+                  className="person-row"
+                  onClick={() => (setContactsOpen(false), selectChat(chat.id))}
                 >
                   <Avatar letter={chat.letter} tone={chat.tone} online={presence && chat.online} />
                   <span className="person-copy">
                     <strong>{chat.name}</strong>
                     <em>{chat.handle || `@${chat.id}`} · {chat.online ? 'на нити' : chat.lastSeen || 'тихо'}</em>
                   </span>
-                  <b className="add-pill ghost">{groupMode ? (groupIds.includes(chat.id) ? 'В группе' : 'Выбрать') : 'Написать'}</b>
+                  <b className="add-pill ghost">Написать</b>
                 </button>
               ))}
             </div>

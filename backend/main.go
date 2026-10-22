@@ -16,8 +16,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"golang.org/x/crypto/bcrypt"
-	_ "modernc.org/sqlite"
 )
 
 type server struct {
@@ -26,23 +27,23 @@ type server struct {
 }
 
 type user struct {
-	ID          int64  `json:"id"`
-	Username    string `json:"username"`
-	DisplayName string `json:"displayName"`
-	CreatedAt   string `json:"createdAt"`
+	ID          int64     `json:"id"`
+	Username    string    `json:"username"`
+	DisplayName string    `json:"displayName"`
+	CreatedAt   time.Time `json:"createdAt"`
 }
 
 type message struct {
-	ID          int64  `json:"id"`
-	SenderID    int64  `json:"senderId"`
-	RecipientID int64  `json:"recipientId"`
-	Text        string `json:"text"`
-	CreatedAt   string `json:"createdAt"`
+	ID          int64     `json:"id"`
+	SenderID    int64     `json:"senderId"`
+	RecipientID int64     `json:"recipientId"`
+	Text        string    `json:"text"`
+	CreatedAt   time.Time `json:"createdAt"`
 }
 
 func main() {
-	path := env("DATABASE_PATH", "vamsilk.db")
-	db, err := sql.Open("sqlite", path)
+	databaseURL := env("DATABASE_URL", "postgres://vamsilk:vamsilk@localhost:5432/vamsilk?sslmode=disable")
+	db, err := sql.Open("pgx", databaseURL)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -93,18 +94,19 @@ func spa(directory string) http.Handler {
 func createTables(db *sql.DB) error {
 	_, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS users (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+			id BIGSERIAL PRIMARY KEY,
+			username TEXT NOT NULL UNIQUE,
 			display_name TEXT NOT NULL,
 			password_hash TEXT NOT NULL,
-			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		);
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(LOWER(username));
 		CREATE TABLE IF NOT EXISTS messages (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			id BIGSERIAL PRIMARY KEY,
 			sender_id INTEGER NOT NULL REFERENCES users(id),
 			recipient_id INTEGER NOT NULL REFERENCES users(id),
 			text TEXT NOT NULL,
-			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		);
 		CREATE INDEX IF NOT EXISTS idx_messages_dialog ON messages(sender_id, recipient_id, created_at);
 	`)
@@ -135,17 +137,18 @@ func (s *server) register(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "Не удалось защитить пароль.")
 		return
 	}
-	result, err := s.db.Exec(`INSERT INTO users (username, display_name, password_hash) VALUES (?, ?, ?)`, input.Username, input.DisplayName, string(hash))
+	u := user{Username: input.Username, DisplayName: input.DisplayName}
+	err = s.db.QueryRow(`INSERT INTO users (username, display_name, password_hash) VALUES ($1, $2, $3) RETURNING id, created_at`, input.Username, input.DisplayName, string(hash)).Scan(&u.ID, &u.CreatedAt)
 	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE") {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 			fail(w, 409, "Этот логин уже занят.")
 			return
 		}
 		fail(w, 500, "Не удалось создать пользователя.")
 		return
 	}
-	id, _ := result.LastInsertId()
-	s.replyWithToken(w, user{ID: id, Username: input.Username, DisplayName: input.DisplayName, CreatedAt: time.Now().UTC().Format(time.RFC3339)})
+	s.replyWithToken(w, u)
 }
 
 func (s *server) login(w http.ResponseWriter, r *http.Request) {
@@ -155,7 +158,7 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	var u user
 	var hash string
-	err := s.db.QueryRow(`SELECT id, username, display_name, password_hash, created_at FROM users WHERE username = ?`, strings.TrimSpace(input.Username)).Scan(&u.ID, &u.Username, &u.DisplayName, &hash, &u.CreatedAt)
+	err := s.db.QueryRow(`SELECT id, username, display_name, password_hash, created_at FROM users WHERE LOWER(username) = LOWER($1)`, strings.TrimSpace(input.Username)).Scan(&u.ID, &u.Username, &u.DisplayName, &hash, &u.CreatedAt)
 	if err != nil || bcrypt.CompareHashAndPassword([]byte(hash), []byte(input.Password)) != nil {
 		fail(w, http.StatusUnauthorized, "Неверный логин или пароль.")
 		return
@@ -204,12 +207,18 @@ func (s *server) messages(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, "Требуется вход.")
 		return
 	}
-	otherID, err := strconv.ParseInt(r.URL.Query().Get("with"), 10, 64)
-	if err != nil || otherID < 1 {
-		fail(w, 400, "Укажите id собеседника: ?with=2")
-		return
+	query := `SELECT id, sender_id, recipient_id, text, created_at FROM messages WHERE (sender_id = $1 OR recipient_id = $1)`
+	args := []any{me.ID}
+	if r.URL.Query().Has("with") {
+		otherID, err := strconv.ParseInt(r.URL.Query().Get("with"), 10, 64)
+		if err != nil || otherID < 1 {
+			fail(w, 400, "Укажите id собеседника: ?with=2")
+			return
+		}
+		query += ` AND ((sender_id = $1 AND recipient_id = $2) OR (sender_id = $2 AND recipient_id = $1))`
+		args = append(args, otherID)
 	}
-	rows, err := s.db.Query(`SELECT id, sender_id, recipient_id, text, created_at FROM messages WHERE (sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?) ORDER BY created_at, id`, me.ID, otherID, otherID, me.ID)
+	rows, err := s.db.Query(query+` ORDER BY created_at, id`, args...)
 	if err != nil {
 		fail(w, 500, "Не удалось получить сообщения.")
 		return
@@ -218,9 +227,15 @@ func (s *server) messages(w http.ResponseWriter, r *http.Request) {
 	list := []message{}
 	for rows.Next() {
 		var m message
-		if rows.Scan(&m.ID, &m.SenderID, &m.RecipientID, &m.Text, &m.CreatedAt) == nil {
-			list = append(list, m)
+		if err := rows.Scan(&m.ID, &m.SenderID, &m.RecipientID, &m.Text, &m.CreatedAt); err != nil {
+			fail(w, 500, "Не удалось получить сообщения.")
+			return
 		}
+		list = append(list, m)
+	}
+	if rows.Err() != nil {
+		fail(w, 500, "Не удалось получить сообщения.")
+		return
 	}
 	respond(w, 200, list)
 }
@@ -244,17 +259,17 @@ func (s *server) sendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var exists bool
-	if s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ?)`, input.RecipientID).Scan(&exists) != nil || !exists {
+	if s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)`, input.RecipientID).Scan(&exists) != nil || !exists {
 		fail(w, 404, "Получатель не найден.")
 		return
 	}
-	result, err := s.db.Exec(`INSERT INTO messages (sender_id, recipient_id, text) VALUES (?, ?, ?)`, me.ID, input.RecipientID, input.Text)
+	m := message{SenderID: me.ID, RecipientID: input.RecipientID, Text: input.Text}
+	err = s.db.QueryRow(`INSERT INTO messages (sender_id, recipient_id, text) VALUES ($1, $2, $3) RETURNING id, created_at`, me.ID, input.RecipientID, input.Text).Scan(&m.ID, &m.CreatedAt)
 	if err != nil {
 		fail(w, 500, "Не удалось сохранить сообщение.")
 		return
 	}
-	id, _ := result.LastInsertId()
-	respond(w, http.StatusCreated, message{ID: id, SenderID: me.ID, RecipientID: input.RecipientID, Text: input.Text, CreatedAt: time.Now().UTC().Format(time.RFC3339)})
+	respond(w, http.StatusCreated, m)
 }
 
 func (s *server) auth(next http.HandlerFunc) http.HandlerFunc {
@@ -273,7 +288,7 @@ func (s *server) currentUser(r *http.Request) (user, error) {
 		return user{}, err
 	}
 	var u user
-	err = s.db.QueryRow(`SELECT id, username, display_name, created_at FROM users WHERE id = ?`, id).Scan(&u.ID, &u.Username, &u.DisplayName, &u.CreatedAt)
+	err = s.db.QueryRow(`SELECT id, username, display_name, created_at FROM users WHERE id = $1`, id).Scan(&u.ID, &u.Username, &u.DisplayName, &u.CreatedAt)
 	return u, err
 }
 

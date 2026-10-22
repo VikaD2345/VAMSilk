@@ -1,14 +1,15 @@
-import { createContext, useContext, useEffect, useMemo, useState } from 'react'
-import { DEMO_USER, createInitialChats, directory as demoDirectory, initialSignals, nowLabel } from '../data'
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { nowLabel } from '../data'
+import { messageTime, syncChats } from '../lib/chatSync'
 
 const AppStateContext = createContext(null)
 
 const THEME_KEY = 'vamsilk-theme'
 const SESSION_KEY = 'vamsilk-session'
-const USERS_KEY = 'vamsilk-users'
-const CHATS_KEY = 'vamsilk-chats-v3'
+const USERS_KEY = 'vamsilk-users-v2'
+const CHATS_KEY = 'vamsilk-chats-v4'
 const PREFS_KEY = 'vamsilk-prefs'
-const SIGNALS_KEY = 'vamsilk-signals'
+const SIGNALS_KEY = 'vamsilk-signals-v2'
 const NOTIFY_KEY = 'vamsilk-notify'
 const TOKEN_KEY = 'vamsilk-token'
 
@@ -81,15 +82,19 @@ async function authRequest(path, body) {
 
 export function AppProvider({ children }) {
   const [theme, setTheme] = useState(() => localStorage.getItem(THEME_KEY) || 'light')
-  const [users, setUsers] = useState(() => readJson(USERS_KEY, [DEMO_USER]))
+  const [users, setUsers] = useState(() => readJson(USERS_KEY, []))
   const [user, setUser] = useState(() => readJson(SESSION_KEY, null))
-  const [directory, setDirectory] = useState(demoDirectory)
-  const [chats, setChats] = useState(() => readJson(CHATS_KEY, createInitialChats()))
-  const [signals, setSignals] = useState(() => readJson(SIGNALS_KEY, initialSignals))
+  const [directory, setDirectory] = useState([])
+  const [chats, setChats] = useState([])
+  const [signals, setSignals] = useState(() => readJson(SIGNALS_KEY, []))
   const [notificationsOn, setNotificationsOn] = useState(() => readJson(NOTIFY_KEY, true))
   const [readReceipts, setReadReceipts] = useState(() => readJson(PREFS_KEY, { readReceipts: true }).readReceipts)
   const [presence, setPresence] = useState(() => readJson(PREFS_KEY, { presence: true }).presence !== false)
-  const [activeChatId, setActiveChatId] = useState('vams')
+  const [activeChatId, setActiveChatId] = useState(null)
+  const [syncError, setSyncError] = useState('')
+  const activeChatRef = useRef(null)
+  const lastReadRef = useRef({})
+  const messageVersion = useRef(0)
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -121,34 +126,67 @@ export function AppProvider({ children }) {
     localStorage.setItem(PREFS_KEY, JSON.stringify({ readReceipts, presence }))
   }, [readReceipts, presence])
 
-  // Contacts are loaded from the common Go database after a user signs in.
+  // Refresh all contacts and conversations, even when their recipient was offline.
   useEffect(() => {
     const token = localStorage.getItem(TOKEN_KEY)
-    if (!token || !user?.nick) return
-    let cancelled = false
+    if (!token || !user?.id) return
+    const controller = new AbortController()
+    let timer
+    lastReadRef.current = readJson(`vamsilk-read-${user.id}`, {})
 
-    fetch('/api/users', { headers: { Authorization: `Bearer ${token}` } })
-      .then((response) => (response.ok ? response.json() : []))
-      .then((apiUsers) => {
-        if (cancelled || !Array.isArray(apiUsers)) return
-        const currentNick = user.nick.toLowerCase()
-        const registered = apiUsers
-          .filter((apiUser) => apiUser.username.toLowerCase() !== currentNick)
-          .map(toDirectoryPerson)
-        setDirectory([...demoDirectory, ...registered])
-      })
-      .catch(() => {
-        // The static demo contacts remain visible if the API is temporarily unavailable.
-      })
-
-    return () => { cancelled = true }
-  }, [user?.nick])
+    async function sync() {
+      const version = messageVersion.current
+      try {
+        const request = async (path) => {
+          const response = await fetch(path, {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: controller.signal,
+          })
+          if (!response.ok) throw new Error(response.status === 401
+            ? 'Сессия истекла. Выйдите и войдите снова.'
+            : 'Не удалось обновить контакты и сообщения.')
+          const data = await response.json()
+          if (!Array.isArray(data)) throw new Error('Не удалось обновить контакты и сообщения.')
+          return data
+        }
+        const [apiUsers, messages] = await Promise.all([request('/api/users'), request('/api/messages')])
+        if (controller.signal.aborted || localStorage.getItem(TOKEN_KEY) !== token) return
+        // An in-flight snapshot must not overwrite a message just sent.
+        if (version !== messageVersion.current) return
+        const people = apiUsers.filter((person) => person.id !== user.id).map(toDirectoryPerson)
+        const active = activeChatRef.current
+        if (active) {
+          const latest = messages.filter((message) => message.recipientId === user.id && `user-${message.senderId}` === active)
+            .reduce((max, message) => Math.max(max, message.id), lastReadRef.current[active] || 0)
+          lastReadRef.current = { ...lastReadRef.current, [active]: latest }
+          localStorage.setItem(`vamsilk-read-${user.id}`, JSON.stringify(lastReadRef.current))
+        }
+        setDirectory(people)
+        setChats((previous) => syncChats(previous, people, messages, user, lastReadRef.current))
+        setSyncError('')
+      } catch (error) {
+        if (!controller.signal.aborted) setSyncError(error.message || 'Нет связи с сервером. Повторяем подключение…')
+      } finally {
+        if (!controller.signal.aborted) timer = window.setTimeout(sync, 3000)
+      }
+    }
+    sync()
+    return () => {
+      controller.abort()
+      window.clearTimeout(timer)
+    }
+  }, [user?.id])
 
   const api = useMemo(() => {
     async function login(nick, password) {
       try {
         const data = await authRequest('/api/auth/login', { username: nick, password })
         localStorage.setItem(TOKEN_KEY, data.token)
+        setChats([])
+        setDirectory([])
+        setSyncError('')
+        activeChatRef.current = null
+        setActiveChatId(null)
         setUser(toFrontendUser(data.user))
         return { ok: true }
       } catch (error) {
@@ -161,6 +199,11 @@ export function AppProvider({ children }) {
         const data = await authRequest('/api/auth/register', { username: nick, displayName: name, password })
         localStorage.setItem(TOKEN_KEY, data.token)
         const next = toFrontendUser(data.user)
+        setChats([])
+        setDirectory([])
+        setSyncError('')
+        activeChatRef.current = null
+        setActiveChatId(null)
         setUsers((prev) => [...prev, next])
         setUser(next)
         return { ok: true }
@@ -171,6 +214,11 @@ export function AppProvider({ children }) {
 
     function logout() {
       localStorage.removeItem(TOKEN_KEY)
+      setChats([])
+      setDirectory([])
+      activeChatRef.current = null
+      setActiveChatId(null)
+      setSyncError('')
       setUser(null)
     }
 
@@ -191,60 +239,55 @@ export function AppProvider({ children }) {
       ])
     }
 
-    function pushIncoming(chatId, message) {
-      setChats((prev) => {
-        const chat = prev.find((item) => item.id === chatId)
-        if (!chat || chat.muted) {
-          if (chat?.muted) {
-            return prev.map((item) => (item.id === chatId ? { ...item, typing: false } : item))
-          }
-          return prev
-        }
-        const incoming = { id: `m-${Date.now()}`, time: nowLabel(), ...message }
-        const messages = chat.messages.map((item) => (item.mine ? { ...item, status: 'read' } : item))
-        return bumpChat(prev, chatId, {
-          messages: [...messages, incoming],
-          preview: incoming.text,
-          time: incoming.time,
-          typing: false,
-          unread: activeChatId === chatId ? 0 : (chat.unread || 0) + 1,
-          badge: undefined,
-        })
-      })
-      const chat = chats.find((item) => item.id === chatId)
-      if (!chat?.muted) addSignal(message.author || 'Нить', message.text)
-    }
-
-    function sendMessage(chatId, text, reply) {
+    async function sendMessage(chatId, text, reply) {
       const clean = text.trim()
-      if (!clean) return
-      const time = nowLabel()
-      setChats((prev) => {
-        const chat = prev.find((item) => item.id === chatId)
-        if (!chat) return prev
+      const chat = chats.find((item) => item.id === chatId)
+      const token = localStorage.getItem(TOKEN_KEY)
+      if (!clean || !chat?.backendUserId || !token) return { ok: false, error: 'Не выбран зарегистрированный пользователь.' }
+      try {
+        const response = await fetch('/api/messages', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ recipientId: chat.backendUserId, text: clean }),
+        })
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.error || 'Не удалось отправить сообщение.')
+        if (localStorage.getItem(TOKEN_KEY) !== token) return { ok: false, error: 'Сессия изменилась.' }
+        messageVersion.current += 1
         const mine = {
-          id: `m-${Date.now()}`,
+          id: `m-${data.id}`,
+          backendId: data.id,
           author: user?.name || 'Я',
           mine: true,
-          text: clean,
-          time,
+          text: data.text,
+          time: messageTime(data.createdAt),
           status: 'sent',
-          meta: 'одна нить',
+          meta: 'сохранено в базе',
           replyTo: reply ? { author: reply.author, text: reply.text } : null,
         }
-        return bumpChat(prev, chatId, {
-          messages: [...chat.messages, mine],
-          preview: clean,
-          time,
-          typing: false,
-          unread: 0,
-          badge: undefined,
-        })
-      })
+        setChats((prev) => prev.map((item) => (item.id === chatId ? {
+          ...item,
+          messages: [...item.messages.filter((message) => message.id !== mine.id), mine],
+          lastMessageId: data.id,
+          preview: mine.text,
+          time: mine.time,
+        } : item)))
+        return { ok: true }
+      } catch (error) {
+        return { ok: false, error: error.message }
+      }
     }
 
     function markChatRead(chatId) {
+      activeChatRef.current = chatId
       setActiveChatId(chatId)
+      const chat = chats.find((item) => item.id === chatId)
+      if (chat && user?.id) {
+        const latest = chat.messages.filter((message) => !message.mine)
+          .reduce((max, message) => Math.max(max, message.backendId || 0), lastReadRef.current[chatId] || 0)
+        lastReadRef.current = { ...lastReadRef.current, [chatId]: latest }
+        localStorage.setItem(`vamsilk-read-${user.id}`, JSON.stringify(lastReadRef.current))
+      }
       setChats((prev) => prev.map((chat) => (chat.id === chatId ? { ...chat, unread: 0 } : chat)))
     }
 
@@ -318,7 +361,7 @@ export function AppProvider({ children }) {
     function removeChat(chatId) {
       if (chatId === 'vams') return
       setChats((prev) => prev.filter((chat) => chat.id !== chatId))
-      if (activeChatId === chatId) setActiveChatId('vams')
+      if (activeChatId === chatId) setActiveChatId(null)
     }
 
     function createGroup(name, memberIds) {
@@ -404,6 +447,7 @@ export function AppProvider({ children }) {
       updateProfile,
       directory,
       sendMessage,
+      syncError,
       markChatRead,
       openOrCreateChat,
       addContact,
@@ -414,7 +458,7 @@ export function AppProvider({ children }) {
       removeChat,
       markSignalsRead,
     }
-  }, [theme, users, user, chats, signals, notificationsOn, readReceipts, presence, activeChatId])
+  }, [theme, users, user, chats, signals, notificationsOn, readReceipts, presence, activeChatId, directory, syncError])
 
   return <AppStateContext.Provider value={api}>{children}</AppStateContext.Provider>
 }

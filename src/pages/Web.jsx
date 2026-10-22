@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { GlitchTitle } from '../components/Brand'
 import { IconSearch } from '../components/Icons'
-import { directory } from '../data'
 import { useApp } from '../context/AppState'
 
 const spots = {
@@ -70,18 +69,15 @@ function spiderMarkup(x, y, deg, wave, colors) {
 
 export default function Web() {
   const navigate = useNavigate()
-  const { theme, chats } = useApp()
+  const { theme, chats, directory } = useApp()
   const contacts = chats.filter((chat) => chat.kind === 'dm')
-  const [selectedId, setSelectedId] = useState('anya')
+  const [selectedId, setSelectedId] = useState(null)
   const [query, setQuery] = useState('')
   const [hoverId, setHoverId] = useState(null)
   const [fx, setFx] = useState('')
   const [wobble, setWobble] = useState(null)
   const frame = useRef(0)
-  const selected =
-    directory.find((person) => person.id === selectedId) ||
-    contacts.find((chat) => chat.id === selectedId) ||
-    contacts[0]
+  const selected = contacts.find((chat) => chat.id === selectedId) || contacts[0]
 
   const nodes = useMemo(
     () =>
@@ -93,7 +89,7 @@ export default function Web() {
         }
         return { ...meta, ...chat, ...spot, freq: meta.freq || 'rare' }
       }),
-    [contacts],
+    [contacts, directory],
   )
   const nodesRef = useRef(nodes)
   nodesRef.current = nodes
@@ -264,7 +260,7 @@ export default function Web() {
           <g className="web-fx" dangerouslySetInnerHTML={{ __html: fx }} />
         </svg>
 
-        <aside className="thread-card" data-theme-preview={theme}>
+        {selected ? <aside className="thread-card" data-theme-preview={theme}>
           <div className="thread-card-who">
             <span className={`avatar tone-${selected.tone}`}>{selected.letter}</span>
             <span>
@@ -288,7 +284,7 @@ export default function Web() {
           <button className="btn-hot btn-wide" type="button" onClick={() => navigate(`/app/chats?open=${selected.id}`)}>
             Кинуть нить
           </button>
-        </aside>
+        </aside> : <p className="empty-search">Здесь появятся зарегистрированные пользователи.</p>}
       </div>
     </div>
   )

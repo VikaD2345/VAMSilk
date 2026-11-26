@@ -5,7 +5,7 @@ services:
     environment:
       POSTGRES_DB: vamsilk
       POSTGRES_USER: vamsilk
-      POSTGRES_PASSWORD: vamsilk
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vamsilk}
     ports:
       - "127.0.0.1:${DB_PORT:-5432}:5432"
     volumes:
@@ -16,24 +16,111 @@ services:
       timeout: 5s
       retries: 10
 
-  app:
-    build: .
+  # One-shot: creates vamsilk_auth and vamsilk_messages, then copies rows from the old monolith database if it still has data.
+  split-legacy:
+    build:
+      context: .
+      target: split-legacy
+    environment:
+      DATABASE_URL: postgres://vamsilk:${POSTGRES_PASSWORD:-vamsilk}@db:5432/postgres?sslmode=disable
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  auth:
+    build:
+      context: .
+      target: auth
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgres://vamsilk:vamsilk@db:5432/vamsilk?sslmode=disable
+      DATABASE_URL: postgres://vamsilk:${POSTGRES_PASSWORD:-vamsilk}@db:5432/vamsilk_auth?sslmode=disable
       JWT_SECRET: ${JWT_SECRET:-local-development-only-change-before-publishing}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-local-development-internal-token}
+      APP_ENV: ${APP_ENV:-}
+      PORT: "8080"
+    depends_on:
+      split-legacy:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  messages:
+    build:
+      context: .
+      target: messages
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://vamsilk:${POSTGRES_PASSWORD:-vamsilk}@db:5432/vamsilk_messages?sslmode=disable
+      AUTH_URL: http://auth:8080
+      JWT_SECRET: ${JWT_SECRET:-local-development-only-change-before-publishing}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-local-development-internal-token}
+      APP_ENV: ${APP_ENV:-}
+      PORT: "8080"
+      MEDIA_DIR: /app/media
+    volumes:
+      - message_media:/app/media
+    depends_on:
+      split-legacy:
+        condition: service_completed_successfully
+      auth:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  gateway:
+    build:
+      context: .
+      target: gateway
+    restart: unless-stopped
+    environment:
+      AUTH_URL: http://auth:8080
+      MESSAGES_URL: http://messages:8080
       STATIC_DIR: /app/public
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      PORT: "8080"
     ports:
       - "${APP_PORT:-8080}:8080"
+    depends_on:
+      auth:
+        condition: service_healthy
+      messages:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 15s
+
+  # Optional HTTPS entry. Start it with: docker compose --profile https up -d
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["https"]
+    restart: unless-stopped
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
     depends_on:
-      db:
+      gateway:
         condition: service_healthy
 
 volumes:
   postgres_data:
+  message_media:
+  caddy_data:
+  caddy_config:

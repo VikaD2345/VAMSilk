@@ -234,7 +234,7 @@ export function createInitialChats() {
     name: 'Команда VAMS',
     letter: 'V',
     tone: 'hot',
-    online: true,
+    online: false,
     typing: false,
     typingName: 'Аня',
     preview: 'Аня плетёт сообщение...',

@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { nowLabel } from '../data'
+import { createInitialChats, nowLabel, people as designedPeople, strangers } from '../data'
 import { messageTime, syncChats } from '../lib/chatSync'
+import { compressPhoto } from '../lib/photo'
 
 const AppStateContext = createContext(null)
 
@@ -12,6 +13,18 @@ const PREFS_KEY = 'vamsilk-prefs'
 const SIGNALS_KEY = 'vamsilk-signals-v2'
 const NOTIFY_KEY = 'vamsilk-notify'
 const TOKEN_KEY = 'vamsilk-token'
+
+function storeToken(token) {
+  if (token) {
+    localStorage.setItem(TOKEN_KEY, token)
+    document.cookie = `vamsilk-token=${encodeURIComponent(token)}; Path=/; SameSite=Lax; Max-Age=86400`
+    return
+  }
+  localStorage.removeItem(TOKEN_KEY)
+  document.cookie = 'vamsilk-token=; Path=/; Max-Age=0'
+}
+
+storeToken(localStorage.getItem(TOKEN_KEY))
 
 function readJson(key, fallback) {
   try {
@@ -50,22 +63,29 @@ function toFrontendUser(apiUser) {
   }
 }
 
+const designByName = new Map([...designedPeople, ...strangers].map((person) => [person.name.toLowerCase(), person]))
+const fallbackFreq = ['constant', 'often', 'rare']
+const fallbackSpot = ['top', 'tr', 'br', 'bottom', 'bl', 'left']
+
 function toDirectoryPerson(apiUser) {
-  const tones = ['hot', 'cool', 'violet']
+  const tones = ['hot', 'cool']
   const name = apiUser.displayName || apiUser.username
+  const design = designByName.get(name.toLowerCase())
   return {
     id: `user-${apiUser.id}`,
     backendUserId: apiUser.id,
     name,
-    letter: name.slice(0, 1).toUpperCase(),
-    tone: tones[apiUser.id % tones.length],
-    online: false,
+    letter: design?.letter || name.slice(0, 1).toUpperCase(),
+    tone: design?.tone || tones[apiUser.id % tones.length],
+    online: Boolean(apiUser.online),
     handle: `@${apiUser.username}`,
-    about: 'Зарегистрирован в VAMSilk',
-    lastSeen: 'недавно зарегистрировался',
-    threads: 0,
-    streak: 0,
-    freq: 'new',
+    about: design?.about || 'Зарегистрирован в VAMSilk',
+    lastSeen: apiUser.online ? 'в сети' : 'не в сети',
+    threads: design?.threads || 0,
+    streak: design?.streak || 0,
+    freq: design?.freq || fallbackFreq[apiUser.id % fallbackFreq.length],
+    spot: design?.spot || fallbackSpot[apiUser.id % fallbackSpot.length],
+    sampleMessages: design?.messages || [],
   }
 }
 
@@ -162,7 +182,12 @@ export function AppProvider({ children }) {
           localStorage.setItem(`vamsilk-read-${user.id}`, JSON.stringify(lastReadRef.current))
         }
         setDirectory(people)
-        setChats((previous) => syncChats(previous, people, messages, user, lastReadRef.current))
+        setChats((previous) => {
+          const next = syncChats(previous, people, messages, user, lastReadRef.current)
+          if (next.some((chat) => chat.id === 'vams')) return next
+          const team = createInitialChats().find((chat) => chat.id === 'vams')
+          return team ? [team, ...next] : next
+        })
         setSyncError('')
       } catch (error) {
         if (!controller.signal.aborted) setSyncError(error.message || 'Нет связи с сервером. Повторяем подключение…')
@@ -181,7 +206,7 @@ export function AppProvider({ children }) {
     async function login(nick, password) {
       try {
         const data = await authRequest('/api/auth/login', { username: nick, password })
-        localStorage.setItem(TOKEN_KEY, data.token)
+        storeToken(data.token)
         setChats([])
         setDirectory([])
         setSyncError('')
@@ -197,7 +222,7 @@ export function AppProvider({ children }) {
     async function register({ nick, name, password }) {
       try {
         const data = await authRequest('/api/auth/register', { username: nick, displayName: name, password })
-        localStorage.setItem(TOKEN_KEY, data.token)
+        storeToken(data.token)
         const next = toFrontendUser(data.user)
         setChats([])
         setDirectory([])
@@ -213,7 +238,7 @@ export function AppProvider({ children }) {
     }
 
     function logout() {
-      localStorage.removeItem(TOKEN_KEY)
+      storeToken('')
       setChats([])
       setDirectory([])
       activeChatRef.current = null
@@ -270,6 +295,48 @@ export function AppProvider({ children }) {
           messages: [...item.messages.filter((message) => message.id !== mine.id), mine],
           lastMessageId: data.id,
           preview: mine.text,
+          time: mine.time,
+        } : item)))
+        return { ok: true }
+      } catch (error) {
+        return { ok: false, error: error.message }
+      }
+    }
+
+    async function sendPhoto(chatId, file) {
+      const chat = chats.find((item) => item.id === chatId)
+      const token = localStorage.getItem(TOKEN_KEY)
+      if (!chat?.backendUserId || !token) return { ok: false, error: 'Не выбран зарегистрированный пользователь.' }
+      try {
+        const photo = await compressPhoto(file)
+        const body = new FormData()
+        body.append('recipientId', String(chat.backendUserId))
+        body.append('photo', photo, 'photo.jpg')
+        const response = await fetch('/api/messages', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          body,
+        })
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.error || 'Не удалось отправить фото.')
+        if (localStorage.getItem(TOKEN_KEY) !== token) return { ok: false, error: 'Сессия изменилась.' }
+        messageVersion.current += 1
+        const mine = {
+          id: `m-${data.id}`,
+          backendId: data.id,
+          author: user?.name || 'Я',
+          mine: true,
+          text: data.text || '',
+          imageId: data.imageId,
+          time: messageTime(data.createdAt),
+          status: 'sent',
+          meta: 'сохранено в базе',
+        }
+        setChats((prev) => prev.map((item) => (item.id === chatId ? {
+          ...item,
+          messages: [...item.messages.filter((message) => message.id !== mine.id), mine],
+          lastMessageId: data.id,
+          preview: mine.text || 'Фото',
           time: mine.time,
         } : item)))
         return { ok: true }
@@ -447,6 +514,7 @@ export function AppProvider({ children }) {
       updateProfile,
       directory,
       sendMessage,
+      sendPhoto,
       syncError,
       markChatRead,
       openOrCreateChat,

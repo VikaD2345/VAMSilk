@@ -4,6 +4,45 @@ import { GlitchTitle } from '../components/Brand'
 import { IconClip, IconClose, IconPhone, IconPlus, IconSearch, IconStar } from '../components/Icons'
 import { useApp } from '../context/AppState'
 
+function Photo({ imageId, onOpen }) {
+  const [src, setSrc] = useState('')
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    const token = localStorage.getItem('vamsilk-token')
+    const controller = new AbortController()
+    let objectUrl = ''
+    fetch(`/api/media/${encodeURIComponent(imageId)}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: controller.signal,
+    })
+      .then((response) => {
+        if (!response.ok) throw new Error('photo')
+        return response.blob()
+      })
+      .then((blob) => {
+        if (controller.signal.aborted || !blob.type.startsWith('image/')) throw new Error('photo')
+        objectUrl = URL.createObjectURL(blob)
+        setSrc(objectUrl)
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true)
+      })
+    return () => {
+      controller.abort()
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [imageId])
+
+  if (failed) return <span className="photo-pending">Фото не загрузилось</span>
+  if (!src) return <span className="photo-pending">Фото открывается…</span>
+  return (
+    <button type="button" className="photo-button" onClick={() => onOpen(src)}>
+      <img className="photo" src={src} alt="Фото" />
+    </button>
+  )
+}
+
 const emojis = ['🕸️', '✨', '🔥', '💜', '👋']
 
 function Avatar({ letter, tone, size = 'md', online = false }) {
@@ -20,6 +59,7 @@ export default function Chats() {
   const {
     chats,
     sendMessage,
+    sendPhoto,
     markChatRead,
     addContact,
     deleteMessage,
@@ -41,6 +81,7 @@ export default function Chats() {
   const [reply, setReply] = useState(null)
   const [emojiOpen, setEmojiOpen] = useState(false)
   const [infoOpen, setInfoOpen] = useState(false)
+  const [photoView, setPhotoView] = useState('')
   const fileRef = useRef(null)
   const scroller = useRef(null)
   const peopleInput = useRef(null)
@@ -114,10 +155,11 @@ export default function Chats() {
 
   async function onFile(event) {
     const file = event.target.files?.[0]
-    if (!file || !active) return
-    const result = await sendMessage(active.id, `кинул нить: ${file.name}`)
-    if (!result?.ok) showToast(result?.error || 'Не удалось отправить сообщение')
     event.target.value = ''
+    if (!file || !active) return
+    showToast('Отправляю фото...')
+    const result = await sendPhoto(active.id, file)
+    if (!result?.ok) showToast(result?.error || 'Не удалось отправить фото')
   }
 
   return (
@@ -136,16 +178,20 @@ export default function Chats() {
         </label>
 
         {syncError ? <p className="empty-search" role="alert">{syncError}</p> : null}
-        <p className="section-label">НА НИТКЕ</p>
-        <div className="online-row">
-          {online.map((chat) => (
-            <button key={chat.id} type="button" className="online-person" onClick={() => selectChat(chat.id)}>
-              <Avatar letter={chat.letter} tone={chat.tone} online={presence && chat.online} />
-              <span>{chat.name}</span>
-              <small>{chat.typing ? 'плетёт...' : 'на нити'}</small>
-            </button>
-          ))}
-        </div>
+        {online.length > 0 ? (
+          <>
+            <p className="section-label">НА НИТКЕ</p>
+            <div className="online-row">
+              {online.map((chat) => (
+                <button key={chat.id} type="button" className="online-person" onClick={() => selectChat(chat.id)}>
+                  <Avatar letter={chat.letter} tone={chat.tone} online={presence && chat.online} />
+                  <span>{chat.name}</span>
+                  <small>{chat.typing ? 'плетёт...' : 'в сети'}</small>
+                </button>
+              ))}
+            </div>
+          </>
+        ) : null}
 
         <div className="thread-list">
           {filtered.map((chat) => (
@@ -231,7 +277,8 @@ export default function Chats() {
                       </small>
                     ) : null}
                     {message.mine ? null : <b>{message.author}</b>}
-                    <p>{message.text}</p>
+                    {message.imageId ? <Photo imageId={message.imageId} onOpen={setPhotoView} /> : null}
+                    {message.text ? <p>{message.text}</p> : null}
                     <time>
                       {message.time}
                       {message.meta ? ` · ${message.meta}` : ''}
@@ -265,10 +312,10 @@ export default function Chats() {
                 </div>
               ) : null}
               <form className="composer" onSubmit={shoot}>
-                <button className="clip" type="button" aria-label="Прикрепить" onClick={() => fileRef.current?.click()}>
+                <button className="clip" type="button" aria-label="Прикрепить фото" onClick={() => fileRef.current?.click()}>
                   <IconClip />
                 </button>
-                <input ref={fileRef} type="file" hidden onChange={onFile} />
+                <input ref={fileRef} type="file" accept="image/*" hidden onChange={onFile} />
                 <button className="clip" type="button" aria-label="Эмодзи" onClick={() => setEmojiOpen((value) => !value)}>
                   ✦
                 </button>
@@ -283,6 +330,12 @@ export default function Chats() {
           <p className="empty-chat">Выбери нить или найди нового человека.</p>
         )}
       </section>
+
+      {photoView ? (
+        <button className="photo-view" type="button" aria-label="Закрыть фото" onClick={() => setPhotoView('')}>
+          <img src={photoView} alt="Фото" />
+        </button>
+      ) : null}
 
       {infoOpen && active ? (
         <aside className="info-card">

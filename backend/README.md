@@ -1,65 +1,52 @@
-# VAMSilk backend (Go)
+# VAMSilk backend
 
-Небольшой REST API для мессенджера. Он хранит пользователей и личные сообщения в PostgreSQL.
+Три отдельных процесса. Снаружи виден только gateway: он отдаёт сайт и пересылает API. Auth и messages наружу не публикуются и не делят одну базу.
+
+| Сервис | За что отвечает | База |
+| --- | --- | --- |
+| `gateway` | Сайт, `/health`, маршруты `/api/...` | нет |
+| `auth` | Регистрация, вход, JWT, список пользователей | `vamsilk_auth` |
+| `messages` | Личные сообщения. Перед отправкой спрашивает auth, существует ли получатель | `vamsilk_messages` |
+
+Общие секреты `JWT_SECRET` и `INTERNAL_TOKEN` задаются обоим сервисам. Сообщения проверяют подпись токена сами. Служебный адрес `GET /internal/users/{id}` есть только у auth и закрыт заголовком `X-Internal-Token`. Gateway его не проксирует.
 
 ## Запуск
 
-1. Запустить PostgreSQL из корня проекта: `docker compose up -d db`.
-2. Установить Go 1.22 или новее: https://go.dev/dl/
-3. Открыть терминал в папке `backend` и выполнить:
-
-```bash
-go mod tidy
-go run .
-```
-
-Сервер будет доступен по `http://localhost:8080`. Данные хранятся в PostgreSQL-контейнере в Docker volume `postgres_data`.
-
-Перед публикацией обязательно задайте свой секрет:
+Из корня проекта:
 
 ```powershell
-$env:JWT_SECRET = "длинный-случайный-секрет"
-go run .
+docker compose up -d --build
 ```
 
-## Таблицы
+Сайт и API: `http://localhost:8080`.
 
-- `users`: `id`, уникальный `username`, `display_name`, `password_hash`, дата создания.
-- `messages`: отправитель, получатель, текст и дата. Внешние ключи ссылаются на `users`.
+PostgreSQL по-прежнему один контейнер `db`, но внутри две базы. Старая база `vamsilk` при первом запуске копируется в новые, если в них ещё нет строк. Порт Postgres открыт только на `127.0.0.1`.
 
-Пароли никогда не сохраняются открытым текстом: используется `bcrypt`-хеш. После входа сервер выдаёт JWT на 24 часа. Его нужно передавать в защищённые запросы: `Authorization: Bearer <token>`.
+## Методы, которые видит браузер
+
+| Метод | Адрес | Куда уходит | Назначение |
+| --- | --- | --- | --- |
+| POST | `/api/auth/register` | auth | Регистрация: `username`, `displayName`, `password` |
+| POST | `/api/auth/login` | auth | Вход: `username`, `password` |
+| GET | `/api/me` | auth | Текущий пользователь |
+| GET | `/api/users` | auth | Список пользователей |
+| GET | `/api/messages?with=2` | messages | Диалог с пользователем №2 |
+| POST | `/api/messages` | messages | Отправить: `recipientId`, `text` |
+
+Пароль хранится как bcrypt-хеш. Токен живёт 24 часа и передаётся как `Authorization: Bearer <token>`.
+
+## Публикация
+
+На сервере с Docker в `.env` задайте длинные `JWT_SECRET` и `INTERNAL_TOKEN`, `APP_ENV=production` и `APP_PORT=80`. Затем `docker compose up -d --build`. Сайт откроется по адресу сервера.
+
+Если есть домен, добавьте `SITE_ADDRESS=vamsilk.example.com` и запустите `docker compose --profile https up -d`. Caddy сам получит сертификат и будет проксировать gateway.
 
 ## Перенос старой SQLite-базы
 
-Если ранее использовался файл `backend/vamsilk.db`, сначала поднимите PostgreSQL (`docker compose up -d db` из корня проекта), затем из папки `backend` выполните:
+Сначала поднимите Postgres (`docker compose up -d db split-legacy` из корня), затем из папки `backend`:
 
 ```powershell
-$env:DATABASE_URL = "postgres://vamsilk:vamsilk@localhost:5432/vamsilk?sslmode=disable"
+$env:AUTH_DATABASE_URL = "postgres://vamsilk:vamsilk@localhost:5432/vamsilk_auth?sslmode=disable"
+$env:MESSAGES_DATABASE_URL = "postgres://vamsilk:vamsilk@localhost:5432/vamsilk_messages?sslmode=disable"
 go run ./cmd/migrate-sqlite
 ```
-
-Утилита переносит пользователей и сообщения, сохраняя их идентификаторы. Её можно безопасно запускать повторно: записи с уже перенесёнными идентификаторами не дублируются.
-
-## Методы API
-
-| Метод | Адрес | Назначение |
-| --- | --- | --- |
-| POST | `/api/auth/register` | Регистрация: `username`, `displayName`, `password` |
-| POST | `/api/auth/login` | Вход: `username`, `password` |
-| GET | `/api/me` | Текущий пользователь |
-| GET | `/api/users` | Список пользователей |
-| GET | `/api/messages?with=2` | Диалог с пользователем №2 |
-| POST | `/api/messages` | Отправить: `recipientId`, `text` |
-
-Пример регистрации:
-
-```powershell
-Invoke-RestMethod -Method Post http://localhost:8080/api/auth/register -ContentType 'application/json' -Body '{"username":"vika","displayName":"Вика","password":"secret67"}'
-```
-
-### Что легко рассказать на защите
-
-1. React отвечает за экран, Go — за правила и данные.
-2. При регистрации Go проверяет поля, хеширует пароль и добавляет пользователя в PostgreSQL.
-3. При входе Go сравнивает хеш и выдаёт JWT; без него сообщения читать или отправлять нельзя.
-4. PostgreSQL — серверная БД: несколько экземпляров приложения могут подключаться к одной базе. Для реальной отказоустойчивости используют управляемый PostgreSQL с репликами и автоматическим переключением.

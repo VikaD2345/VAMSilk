@@ -1,61 +1,50 @@
 # VAMSilk
 
-Учебный мессенджер: React-фронтенд и Go-бэкенд с PostgreSQL.
+Учебный мессенджер. React-интерфейс и три Go-сервиса: gateway, auth и messages. Данные лежат в PostgreSQL, у каждого сервиса своя база.
+
+Браузер открывает только gateway. Он отдаёт собранный сайт и пересылает `/api/auth/*`, `/api/me` и `/api/users` в auth, а `/api/messages` в messages. Auth выпускает JWT. Messages проверяет этот токен и перед отправкой спрашивает auth, есть ли такой получатель. Сервисы не читают таблицы друг друга.
 
 ## Весь проект в Docker
 
-Запустите Docker Desktop (Linux containers), откройте терминал в папке проекта:
+Запустите Docker Desktop (Linux containers) и в папке проекта выполните:
 
 ```powershell
 docker compose up -d --build
 ```
 
-Откройте http://localhost:8080. Отдельно устанавливать Go, Node.js и PostgreSQL для этого запуска не нужно.
-Compose запустит два контейнера: `app` (Go API и собранный React) и `db` (PostgreSQL).
-Первый запуск скачивает образы и зависимости и может занять несколько минут.
+Откройте http://localhost:8080. Отдельно ставить Go, Node.js и PostgreSQL не нужно.
+Первый запуск скачивает образы и может занять несколько минут. Если в старой базе `vamsilk` уже были пользователи и сообщения, одноразовая команда `split-legacy` перенесёт их в `vamsilk_auth` и `vamsilk_messages`.
 
 ```powershell
-docker compose ps           # состояние контейнеров
-docker compose logs -f app  # логи сервера, Ctrl+C завершает только просмотр
-docker compose down         # остановить контейнеры, сохранить базу
-docker compose up -d        # запустить снова
+docker compose ps
+docker compose logs -f gateway
+docker compose down
+docker compose up -d
 ```
 
-PostgreSQL хранит данные в именованном томе `postgres_data`. Команда `docker compose down -v` удалит этот том вместе с базой, поэтому для обычной остановки используйте `down` без `-v`.
-Для публикации задайте свой `JWT_SECRET` через `.env` (пример — `.env.example`).
-Если порт занят, измените `APP_PORT` (например, `8081`) или `DB_PORT` в `.env` и повторите запуск.
-Это настройки Compose; для запуска Go напрямую переменные задаются в терминале.
+`docker compose down` сохраняет том `postgres_data`. `docker compose down -v` удаляет его вместе с базой.
 
-Краткая памятка по Go, функциям сервера и ответам на защите: [docs/DEFENSE.md](docs/DEFENSE.md).
+Перед публикацией задайте свои секреты в `.env` (образец — `.env.example`): `JWT_SECRET`, `INTERNAL_TOKEN` и `APP_ENV=production`.
 
-## Запуск
+## Сайт, который открывается не только на этом компьютере
 
-Сначала запустите PostgreSQL:
+На машине, которая всегда включена и где установлен Docker:
+
+1. Скопируйте проект на эту машину.
+2. В `.env` запишите длинные случайные `JWT_SECRET` и `INTERNAL_TOKEN`, строку `APP_ENV=production` и `APP_PORT=80`.
+3. Откройте входящий порт 80.
+4. Запустите `docker compose up -d --build`.
+
+Сайт будет доступен по адресу этой машины, например `http://203.0.113.10`.
+
+Если есть домен, направьте его на машину, добавьте в `.env` строку `SITE_ADDRESS=vamsilk.example.com` и запустите:
 
 ```powershell
-docker compose up -d db
+docker compose --profile https up -d --build
 ```
 
-Затем запустите API в первом терминале:
+Caddy получит сертификат и откроет сайт по `https://vamsilk.example.com`. Пока домен указывает на машину и Docker запущен, сайт открывается откуда угодно.
 
-```powershell
-cd backend
-$env:DATABASE_URL = "postgres://vamsilk:vamsilk@localhost:5432/vamsilk?sslmode=disable"
-$env:JWT_SECRET = "замените-на-длинный-случайный-секрет"
-go run .
-```
+Локальная разработка интерфейса по-прежнему отдельная: `npm install`, затем `npm run dev`, и страница `http://127.0.0.1:5173`. Vite проксирует `/api` на gateway `http://localhost:8080`.
 
-Затем во втором терминале запустите React-приложение:
-
-```powershell
-npm install
-npm run dev
-```
-
-Откройте `http://127.0.0.1:5173`, зарегистрируйте нового пользователя и войдите. Экран авторизации подключён к Go API через Vite-прокси.
-
-Полное описание базы, маршрутов API и примеры запросов — в [backend/README.md](backend/README.md).
-
-## Развёртывание
-
-В проекте есть `Dockerfile`: он собирает React-интерфейс и Go API в один контейнер. Базу PostgreSQL нужно подключить как отдельный managed PostgreSQL-сервис (например, от Railway, Render, Neon или Supabase) и передать его строку подключения в `DATABASE_URL`. Задайте переменную окружения `JWT_SECRET` со случайным длинным значением.
+Подробности по базам и маршрутам — в [backend/README.md](backend/README.md). Памятка для защиты — в [docs/DEFENSE.md](docs/DEFENSE.md).

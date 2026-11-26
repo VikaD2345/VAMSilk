@@ -79,18 +79,26 @@ export default function Web() {
   const frame = useRef(0)
   const selected = contacts.find((chat) => chat.id === selectedId) || contacts[0]
 
-  const nodes = useMemo(
-    () =>
-      contacts.map((chat, index) => {
-        const meta = directory.find((person) => person.id === chat.id) || chat
-        const spot = spots[meta.spot] || {
-          x: 240 + Math.cos((index / Math.max(contacts.length, 1)) * Math.PI * 2 - Math.PI / 2) * 148,
-          y: 226 + Math.sin((index / Math.max(contacts.length, 1)) * Math.PI * 2 - Math.PI / 2) * 136,
-        }
-        return { ...meta, ...chat, ...spot, freq: meta.freq || 'rare' }
-      }),
-    [contacts, directory],
-  )
+  const nodes = useMemo(() => {
+    const spotOrder = ['top', 'tr', 'br', 'bottom', 'bl', 'left']
+    const outer = [
+      { x: 452, y: 226 },
+      { x: 28, y: 226 },
+      { x: 240, y: 20 },
+      { x: 240, y: 452 },
+    ]
+    const taken = new Set()
+    let extra = 0
+    return contacts.map((chat) => {
+      const meta = directory.find((person) => person.id === chat.id) || chat
+      let spotName = spots[meta.spot] ? meta.spot : null
+      if (!spotName || taken.has(spotName)) spotName = spotOrder.find((name) => !taken.has(name)) || null
+      if (spotName) taken.add(spotName)
+      const spot = spotName ? spots[spotName] : outer[extra++] || outer[outer.length - 1]
+      const freq = meta.freq === 'often' || meta.freq === 'constant' ? meta.freq : 'rare'
+      return { ...meta, ...chat, ...spot, freq }
+    })
+  }, [contacts, directory])
   const nodesRef = useRef(nodes)
   nodesRef.current = nodes
   const needle = query.trim().toLowerCase()

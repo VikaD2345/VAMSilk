@@ -1,55 +1,60 @@
-// migrate-sqlite copies the old local SQLite data into PostgreSQL once.
+// migrate-sqlite copies the old local SQLite data into the auth and messages databases.
 package main
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
 	"os"
+	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"vamsilk-backend/internal/auth"
+	"vamsilk-backend/internal/messages"
+	"vamsilk-backend/internal/platform/postgres"
+
 	_ "modernc.org/sqlite"
 )
 
 func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
 	oldDB, err := sql.Open("sqlite", env("OLD_SQLITE_PATH", "vamsilk.db"))
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer oldDB.Close()
-	newDB, err := sql.Open("pgx", env("DATABASE_URL", "postgres://vamsilk:vamsilk@localhost:5432/vamsilk?sslmode=disable"))
+
+	authDB, err := postgres.Open(ctx, env("AUTH_DATABASE_URL", "postgres://vamsilk:vamsilk@localhost:5432/vamsilk_auth?sslmode=disable"))
 	if err != nil {
+		log.Fatalf("auth database is unavailable: %v", err)
+	}
+	defer authDB.Close()
+	messagesDB, err := postgres.Open(ctx, env("MESSAGES_DATABASE_URL", "postgres://vamsilk:vamsilk@localhost:5432/vamsilk_messages?sslmode=disable"))
+	if err != nil {
+		log.Fatalf("messages database is unavailable: %v", err)
+	}
+	defer messagesDB.Close()
+	if err := auth.Migrate(ctx, authDB); err != nil {
 		log.Fatal(err)
 	}
-	defer newDB.Close()
-	if err := newDB.Ping(); err != nil {
-		log.Fatalf("PostgreSQL is unavailable: %v", err)
-	}
-	if err := createTables(newDB); err != nil {
+	if err := messages.Migrate(ctx, messagesDB); err != nil {
 		log.Fatal(err)
 	}
-	if err := migrateUsers(oldDB, newDB); err != nil {
+	if err := migrateUsers(oldDB, authDB); err != nil {
 		log.Fatal(err)
 	}
-	if err := migrateMessages(oldDB, newDB); err != nil {
+	if err := migrateMessages(oldDB, messagesDB); err != nil {
 		log.Fatal(err)
 	}
-	if _, err := newDB.Exec(`SELECT setval('users_id_seq', GREATEST(COALESCE((SELECT MAX(id) FROM users), 1), 1), true)`); err != nil {
+	if _, err := authDB.ExecContext(ctx, `SELECT setval(pg_get_serial_sequence('users', 'id'), GREATEST(COALESCE((SELECT MAX(id) FROM users), 1), 1), true)`); err != nil {
 		log.Fatal(err)
 	}
-	if _, err := newDB.Exec(`SELECT setval('messages_id_seq', GREATEST(COALESCE((SELECT MAX(id) FROM messages), 1), 1), true)`); err != nil {
+	if _, err := messagesDB.ExecContext(ctx, `SELECT setval(pg_get_serial_sequence('messages', 'id'), GREATEST(COALESCE((SELECT MAX(id) FROM messages), 1), 1), true)`); err != nil {
 		log.Fatal(err)
 	}
 	log.Println("Migration completed successfully.")
-}
-
-func createTables(db *sql.DB) error {
-	_, err := db.Exec(`
-CREATE TABLE IF NOT EXISTS users (id BIGSERIAL PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, password_hash TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
-CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(LOWER(username));
-CREATE TABLE IF NOT EXISTS messages (id BIGSERIAL PRIMARY KEY, sender_id INTEGER NOT NULL REFERENCES users(id), recipient_id INTEGER NOT NULL REFERENCES users(id), text TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
-CREATE INDEX IF NOT EXISTS idx_messages_dialog ON messages(sender_id, recipient_id, created_at);`)
-	return err
 }
 
 func migrateUsers(oldDB, newDB *sql.DB) error {

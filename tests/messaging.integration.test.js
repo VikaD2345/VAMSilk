@@ -47,8 +47,10 @@ test('messages survive login and are visible only to participants', async () => 
     const ids = created.map(({ user }) => user.id).filter(Number.isSafeInteger)
     if (ids.length) {
       const list = ids.join(',')
-      execFileSync('docker', ['compose', 'exec', '-T', 'db', 'psql', '-U', 'vamsilk', '-d', 'vamsilk',
-        '-v', 'ON_ERROR_STOP=1', '-c', `BEGIN; DELETE FROM messages WHERE sender_id IN (${list}) OR recipient_id IN (${list}); DELETE FROM users WHERE id IN (${list}); COMMIT;`])
+      execFileSync('docker', ['compose', 'exec', '-T', 'db', 'psql', '-U', 'vamsilk', '-d', 'vamsilk_messages',
+        '-v', 'ON_ERROR_STOP=1', '-c', `DELETE FROM messages WHERE sender_id IN (${list}) OR recipient_id IN (${list});`])
+      execFileSync('docker', ['compose', 'exec', '-T', 'db', 'psql', '-U', 'vamsilk', '-d', 'vamsilk_auth',
+        '-v', 'ON_ERROR_STOP=1', '-c', `DELETE FROM users WHERE id IN (${list});`])
     }
   }
 })
